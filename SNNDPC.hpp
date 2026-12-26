@@ -1,17 +1,117 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <numeric>
 #include <algorithm>
 #include <queue>
 #include <list>
 #include <tuple>
 
+#if defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
 #ifdef ParallelProvider_IntelTBB
 #include <tbb/parallel_for.h>
 #else
 #include <omp.h>
 #endif
+
+static inline float snndpc_l2_distance(const float* a, const float* b, int d) {
+	float sum = 0.0f;
+	int u = 0;
+#if defined(__AVX2__)
+	if (d >= 8) {
+		__m256 acc0 = _mm256_setzero_ps();
+		if (d >= 32) {
+			__m256 acc1 = _mm256_setzero_ps();
+			__m256 acc2 = _mm256_setzero_ps();
+			__m256 acc3 = _mm256_setzero_ps();
+			for (; u + 32 <= d; u += 32) {
+				__m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + u), _mm256_loadu_ps(b + u));
+				__m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + u + 8), _mm256_loadu_ps(b + u + 8));
+				__m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(a + u + 16), _mm256_loadu_ps(b + u + 16));
+				__m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(a + u + 24), _mm256_loadu_ps(b + u + 24));
+#if defined(__FMA__)
+				acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+				acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+				acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+				acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+#else
+				acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(d0, d0));
+				acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(d1, d1));
+				acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(d2, d2));
+				acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(d3, d3));
+#endif
+			}
+			acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+		}
+		for (; u + 8 <= d; u += 8) {
+			__m256 diff = _mm256_sub_ps(_mm256_loadu_ps(a + u), _mm256_loadu_ps(b + u));
+#if defined(__FMA__)
+			acc0 = _mm256_fmadd_ps(diff, diff, acc0);
+#else
+			acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(diff, diff));
+#endif
+		}
+		__m128 lo = _mm256_castps256_ps128(acc0);
+		__m128 hi = _mm256_extractf128_ps(acc0, 1);
+		__m128 v = _mm_add_ps(lo, hi);
+		v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+		v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+		sum = _mm_cvtss_f32(v);
+	}
+#elif defined(__SSE2__)
+	if (d >= 4) {
+		__m128 acc0 = _mm_setzero_ps();
+		if (d >= 16) {
+			__m128 acc1 = _mm_setzero_ps();
+			__m128 acc2 = _mm_setzero_ps();
+			__m128 acc3 = _mm_setzero_ps();
+			for (; u + 16 <= d; u += 16) {
+				__m128 d0 = _mm_sub_ps(_mm_loadu_ps(a + u), _mm_loadu_ps(b + u));
+				__m128 d1 = _mm_sub_ps(_mm_loadu_ps(a + u + 4), _mm_loadu_ps(b + u + 4));
+				__m128 d2 = _mm_sub_ps(_mm_loadu_ps(a + u + 8), _mm_loadu_ps(b + u + 8));
+				__m128 d3 = _mm_sub_ps(_mm_loadu_ps(a + u + 12), _mm_loadu_ps(b + u + 12));
+				acc0 = _mm_add_ps(acc0, _mm_mul_ps(d0, d0));
+				acc1 = _mm_add_ps(acc1, _mm_mul_ps(d1, d1));
+				acc2 = _mm_add_ps(acc2, _mm_mul_ps(d2, d2));
+				acc3 = _mm_add_ps(acc3, _mm_mul_ps(d3, d3));
+			}
+			acc0 = _mm_add_ps(_mm_add_ps(acc0, acc1), _mm_add_ps(acc2, acc3));
+		}
+		for (; u + 4 <= d; u += 4) {
+			__m128 diff = _mm_sub_ps(_mm_loadu_ps(a + u), _mm_loadu_ps(b + u));
+			acc0 = _mm_add_ps(acc0, _mm_mul_ps(diff, diff));
+		}
+		__m128 v = _mm_add_ps(acc0, _mm_movehl_ps(acc0, acc0));
+		v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+		sum = _mm_cvtss_f32(v);
+	}
+#else
+	if (d >= 4) {
+		float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+		for (; u + 4 <= d; u += 4) {
+			float d0 = a[u] - b[u];
+			float d1 = a[u + 1] - b[u + 1];
+			float d2 = a[u + 2] - b[u + 2];
+			float d3 = a[u + 3] - b[u + 3];
+			s0 += d0 * d0;
+			s1 += d1 * d1;
+			s2 += d2 * d2;
+			s3 += d3 * d3;
+		}
+		sum = (s0 + s1) + (s2 + s3);
+	}
+#endif
+	for (; u < d; u++) {
+		const float diff = a[u] - b[u];
+		sum += diff * diff;
+	}
+	return std::sqrt(sum);
+}
 
 auto SNNDPC(int k, int n, int d, int nc, float* data) {
 	const int unassigned = -1;
@@ -21,14 +121,15 @@ auto SNNDPC(int k, int n, int d, int nc, float* data) {
 	// --------------------------------------------------------------------------------
 
 	const auto distance = new float[n * n];
-	std::fill(distance, distance + n * n, 0);
-	for (int i = 0; i < n; i++)
+	for (int i = 0; i < n; i++) {
+		distance[i * n + i] = 0.0f;
+		const float* row_i = data + static_cast<size_t>(i) * d;
 		for (int j = 0; j < i; j++) {
-			for (int u = 0; u < d; u++)
-				distance[i * n + j] += pow(data[i * d + u] - data[j * d + u], 2);
-			distance[i * n + j] = sqrt(distance[i * n + j]);
-			distance[j * n + i] = distance[i * n + j];
+			const float dist = snndpc_l2_distance(row_i, data + static_cast<size_t>(j) * d, d);
+			distance[i * n + j] = dist;
+			distance[j * n + i] = dist;
 		}
+	}
 
 	// Compute neighbor
 	// --------------------------------------------------------------------------------
@@ -85,19 +186,23 @@ auto SNNDPC(int k, int n, int d, int nc, float* data) {
 	// --------------------------------------------------------------------------------
 
 	const auto similarity = new float[n * n];
-	std::fill(similarity, similarity + n * n, 0);
+	std::fill(similarity, similarity + n * n, 0.0f);
 	for (int i = 0; i < n; i++) {
-		similarity[i * n + i] = 0;
+		const float* dist_i = distance + static_cast<size_t>(i) * n;
 		for (int j = 0; j < i; j++) {
-			const auto first = indexSharedNeighbor + i * n * k + j * k;
-			const auto last = indexSharedNeighbor + i * n * k + j * k + numSharedNeighbor[i * n + j];
+			const int sharedCount = numSharedNeighbor[i * n + j];
+			if (sharedCount < 2) continue;
+			const auto first = indexSharedNeighbor + static_cast<size_t>(i) * n * k + static_cast<size_t>(j) * k;
+			const auto last = first + sharedCount;
 			if (std::binary_search(first, last, i) && std::binary_search(first, last, j)) {
-				float sum = 0;
-				for (int u = 0; u < numSharedNeighbor[i * n + j]; u++) {
-					const int shared = indexSharedNeighbor[i * n * k + j * k + u];
-					sum += distance[i * n + shared] + distance[j * n + shared];
+				const float* dist_j = distance + static_cast<size_t>(j) * n;
+				float sum = 0.0f;
+				for (int u = 0; u < sharedCount; u++) {
+					const int shared = first[u];
+					sum += dist_i[shared] + dist_j[shared];
 				}
-				similarity[j * n + i] = similarity[i * n + j] = pow(numSharedNeighbor[i * n + j], 2) / sum;
+				const float cnt = static_cast<float>(sharedCount);
+				similarity[j * n + i] = similarity[i * n + j] = (cnt * cnt) / sum;
 			}
 		}
 	}
@@ -110,7 +215,7 @@ auto SNNDPC(int k, int n, int d, int nc, float* data) {
 	const auto similarityDesc = new float[n];
 	for (int i = 0; i < n; i++) {
 		std::copy(similarity + i * n, similarity + (i + 1) * n, similarityDesc);
-		sort(similarityDesc, similarityDesc + n, std::greater<>());
+		std::partial_sort(similarityDesc, similarityDesc + k, similarityDesc + n, std::greater<>());
 		rho[i] = std::accumulate(similarityDesc, similarityDesc + k, 0);
 	}
 	delete[] similarity;
@@ -130,11 +235,16 @@ auto SNNDPC(int k, int n, int d, int nc, float* data) {
 	std::iota(indexRhoDesc, indexRhoDesc + n, 0);
 	std::sort(indexRhoDesc, indexRhoDesc + n, [&](int a, int b) { return rho[a] > rho[b]; });
 	for (int i = 1; i < n; i++) {
-		int a = indexRhoDesc[i];
+		const int a = indexRhoDesc[i];
+		const float* dist_a = distance + static_cast<size_t>(a) * n;
+		const float sum_a = distanceNeighborSum[a];
+		float min_delta = infinity;
 		for (int j = 0; j < i; j++) {
-			int b = indexRhoDesc[j];
-			delta[a] = std::min(delta[a], distance[a * n + b] * (distanceNeighborSum[a] + distanceNeighborSum[b]));
+			const int b = indexRhoDesc[j];
+			const float candidate = dist_a[b] * (sum_a + distanceNeighborSum[b]);
+			if (candidate < min_delta) min_delta = candidate;
 		}
+		delta[a] = min_delta;
 	}
 	delta[indexRhoDesc[0]] = -infinity;
 	delta[indexRhoDesc[0]] = *std::max_element(delta, delta + n);
